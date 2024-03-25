@@ -1,0 +1,10 @@
+--- scanner 0 ---
+0,2
+4,1
+3,3
+
+# This is just a 90 deg CCW rotation.
+--- scanner 1 ---
+-2,0
+-1,4
+-3,3
