@@ -11,44 +11,49 @@ from collections import defaultdict
 from dataclasses import dataclass
 from functools import reduce
 
-
 class Point:
-    def __init__(self, x, y):
+    def __init__(self, x, y, z=0):
         self.x = x
         self.y = y
+        self.z = z
 
     def __eq__(self, other):
-        return self.x == other.x and self.y == other.y
+        return self.x == other.x and self.y == other.y and self.z == other.z
 
     def __repr__(self):
-        return f"Point({self.x}, {self.y})"
+        return f"Point({self.x}, {self.y}, {self.z})"
 
     def __add__(self, other):
-        return Point(self.x + other.x, self.y + other.y)
+        return Point(self.x + other.x, self.y + other.y, self.z + other.z)
 
     def __sub__(self, other):
-        return Point(self.x - other.x, self.y - other.y)
+        return Point(self.x - other.x, self.y - other.y, self.z - other.z)
 
     def __iter__(self):
         yield self.x
         yield self.y
+        yield self.z
 
 class Bounds:
-    def __init__(self, left, top, right, bottom):
+    def __init__(self, left=0, right=0, bottom=0, top=0, front=0, back=0):
         self.left = left
-        self.top = top
         self.right = right
         self.bottom = bottom
+        self.top = top
+        self.front = front
+        self.back = back
 
     def __repr__(self):
-        return f"Bounds(left={self.left}, top={self.top}, right={self.right}, bottom={self.bottom})"
+        return f"Bounds(left={self.left}, right={self.right}, bottom={self.bottom}, top={self.top}, front={self.front}, back={self.back})"
 
     def __eq__(self, other):
         return (
             self.left == other.left
-            and self.top == other.top
             and self.right == other.right
             and self.bottom == other.bottom
+            and self.top == other.top
+            and self.front == other.front
+            and self.back == other.back
         )
 
     @staticmethod
@@ -60,19 +65,23 @@ class Bounds:
 
     @staticmethod
     def empty():
-        return Bounds(left=np.inf, top=-np.inf, right=-np.inf, bottom=np.inf)
+        return Bounds(left=np.inf, right=-np.inf, bottom=np.inf, top=-np.inf, front=np.inf, back=-np.inf)
 
     def extend(self, p):
         self.left = min(self.left, p.x)
-        self.top = max(self.top, p.y)
         self.right = max(self.right, p.x)
         self.bottom = min(self.bottom, p.y)
+        self.top = max(self.top, p.y)
+        self.front = min(self.front, p.z)
+        self.back = max(self.back, p.z)
 
     def union(self, other):
         self.left = min(self.left, other.left)
-        self.top = max(self.top, other.top)
         self.right = max(self.right, other.right)
         self.bottom = min(self.bottom, other.bottom)
+        self.top = max(self.top, other.top)
+        self.front = min(self.bottom, other.bottom)
+        self.back = max(self.top, other.top)
 
 class Scanner:
     def __init__(self, name, beacons=[]):
@@ -86,12 +95,9 @@ class Scanner:
         self.beacons.append(beacon)
 
     def get_beacon_array(self):
-        # Return our beacons as an n x 2 array, one row per beacon, offset by
-        # our position.
-        return np.array([[b.x, b.y] for b in self.beacons])
-
-    def set_position(self, position):
-        self.position = position
+        # Return our beacons as an 3 x n array (ie., each beacon is a column
+        # vector).
+        return np.array([[b.x, b.y, b.z] for b in self.beacons]).T
 
 class Grid:
     def __init__(self, bounds):
@@ -105,9 +111,9 @@ class Grid:
         )
         self.bounds = bounds
 
-    def set_cell(self, p, c):
-        x = p.x - self.bounds.left
-        y = p.y - self.bounds.bottom
+    def set_cell(self, x, y, c):
+        x -= self.bounds.left
+        y -= self.bounds.bottom
         self.grid[y][x] = c
 
     def print(self):
@@ -118,14 +124,15 @@ class Grid:
         print()
 
 def draw_map(scanner):
-    bounds = Bounds(top=0, left=0, right=0, bottom=0)
+    bounds = Bounds()
     for b in scanner.beacons:
         bounds.extend(b)
-
     grid = Grid(bounds)
-    grid.set_cell(Point(0, 0), "S")
+    grid.set_cell(0, 0, "S")
     for b in scanner.beacons:
-        grid.set_cell(b, "B")
+        # We only draw the 2d slice at z=0.
+        if b.z == 0:
+            grid.set_cell(b.x, b.y, "B")
     grid.print()
 
 def parse_reports(reports):
@@ -147,16 +154,47 @@ def parse_reports(reports):
             print(f"Found scanner: {scanner.name}.")
         else:
             # This line must be a beacon position.
-            x, y = [int(x) for x in line.split(",")]
-            scanner.add_beacon(Point(x, y))
-            print(f"Found beacon at position ({x}, {y}).")
+            p = Point(*[int(x) for x in line.split(",")])
+            scanner.add_beacon(p)
+            print(f"Found beacon at position {p}.")
     return scanners
 
 
-def build_distance_matrix(scanner):
-    A = scanner.get_beacon_array()
-    a = A.reshape((-1, 1, 2))
-    b = A.reshape((1, -1, 2))
+def build_distance_matrix(A):
+    # A is an array of column vectors, one for each beacon:
+    #
+    #   --                   --
+    #   | x0  x1  x2  ...  xN |
+    #   | y0  y1  y2  ...  yN |
+    #   | z0  z1  z2  ...  zN |
+    #   --                   --
+    #
+    # Our output is an upper triangular matrix of distances:
+    #
+    #   --                       --
+    #   | d00  d01  d02  ...  d0N |
+    #   | d10  d11  d12  ...  d1N |
+    #   |           ...           |
+    #   | dN0  dN1  dN2  ...  dNN |
+    #   --                       --
+    #
+    # To get that, we need to subtract each beacon from every other beacon, then
+    # take the norm of the resulting 3-vector. To do that, we are going to
+    # reshape our matrix of column vectors into two rank 3 tensors:
+    #
+    #   * a single row of 3-vectors, one column for each point
+    #   * a single column of 3-vectors, one row for each point
+    #
+    # When we subtract these, we will get an NxN upper triangular matrix of
+    # 3-vectors, thanks to the magic of broadcasting; we can then take the norm
+    # of that to get the distances.
+    a = A.T.reshape((1, -1, 3))
+    print(a.shape)
+    print(a)
+    b = A.T.reshape((-1, 1, 3))
+    print(b.shape)
+    print(b)
+    print(a - b)
     return np.linalg.norm(a - b, axis=2)
 
 
@@ -174,27 +212,26 @@ def refine_constraints(constraints, bid, matches):
 def match_beacons(s0, s1):
     # Build a dictionary from dist -> [(beacon_1, beacon_2), ...] for the first
     # scanner.
-    #
-    # To get all the distances, we're going to reshape the array of points to an
-    # (n, 1, 2) array, then subtract the "transpose" of the array from itself,
-    # and let broadcasting handle the rest. Note this isn't really the transpose
-    # since that would be a (2, 1, n) array, but we need a (1, n, 2) array for
-    # broadcasting.
     print("Computing distance matrix for scanner 0.")
-    distance_matrix = build_distance_matrix(s0)
+    print(s0.get_beacon_array())
+    distance_matrix = build_distance_matrix(s0.get_beacon_array())
+    print(distance_matrix)
     distance_map = defaultdict(list)
     for (i, j), d in np.ndenumerate(distance_matrix):
         # We only need the upper diagonal.
         if j > i:
             distance_map[d].append((i, j))
-
+    print(distance_map)
+    
     # Now we can build the distance matrix for the second scanner, and for each
     # pair, we can quickly check to see if we have a matching distance in the
     # first scanner's output. If we find a pair with the same distance, then we
     # have a (potential) match for the two beacons. We can fix that match, then
     # keep going and try to match the remaining beacons.
     print("Computing distance matrix for scanner 1.")
-    tmp = build_distance_matrix(s1)
+    print(s1.get_beacon_array())
+    tmp = build_distance_matrix(s1.get_beacon_array())
+    print(tmp)
 
     print("Checking for matching distances.")
     constraints = defaultdict(lambda: set(range(3)))
@@ -235,33 +272,33 @@ def solve_2d_translation(s0, s1, constraints):
     #
     #   x' = x + t_x
     #   y' = y + t_y
+    #   z' = z
     #
     # Where t_x and t_y are the offset from scanner N to scanner 0. We can solve
     # this as a linear system, ax = b, where (1) the b's are our dependent
     # variables, (2) the x's are the independent variables, and (3) the a's are
     # our coefficients:
     #
-    #  --  --   --         --   -- --
-    #  | x' |   | 1  0  t_x |   | x |
-    #  | y' | = | 0  1  t_y | * | y |
-    #  | 1  |   | 0  0  1   |   | 1 |
-    #  --  --   --         --   -- --
+    #  --  --   --            --   -- --
+    #  | x' |   | 1  0  0  t_x |   | x |
+    #  | y' | = | 0  1  0  t_y | * | y |
+    #  | z' |   | 0  0  1  0   |   | z |
+    #  | 1  |   | 0  0  0  1   |   | 1 |
+    #  --  --   --            --   -- --
     #
     # However, to solve with numpy, we need to rearrange our equation like this:
     #
-    #  --  --   --       --   --   --
-    #  | x' |   | 1  0  x |   | t_x |
-    #  | y' | = | 0  1  y | * | t_y |
-    #  | 1  |   | 0  0  1 |   | 1   |
-    #  --  --   --       --   --   --
+    #  --  --   --          --   --   --
+    #  | x' |   | 1  0  0  x |   | t_x |
+    #  | y' | = | 0  1  0  y | * | t_y |
+    #  | z' |   | 0  0  1  z |   | 0   |
+    #  | 1  |   | 0  0  0  1 |   | 1   |
+    #  --  --   --          --   --   --
     #
     # Since numpy expects the a's and b's, and returns the x's.
     #
     # Because we only have two free parameters, a single matching beacon is
     # enough to fully determine a solution for this case.
-    #
-    # In theory the copy here is not needed -- we could just destructively
-    # mutate the original constraints, since we don't need them after this.
     i = None
     j = None
     for k, v in constraints.items():
@@ -272,19 +309,25 @@ def solve_2d_translation(s0, s1, constraints):
     if i is None:
         raise ValueError("Not enough constraints!")
 
+    x0, y0, z0 = s0.beacons[i]
+    x1, y1, z1 = s1.beacons[j]
+    print(x0, y0, z0, x1, y1, z1)
+    if z0 != z1:
+        # We only handle a 2d translation.
+        raise ValueError(f"Points differ in z coordinate: {z0} != {z1}!")
+    
+
     # Note that the coefficient matrix has x1 and y1 in it, and not x0 and y0,
     # because we want to solve for the transform from scanner 1's coordinate
     # axes to scanner 0's.
-    x0, y0 = s0.beacons[i]
-    x1, y1 = s1.beacons[j]
-    print(x0, y0, x1, y1)
-    a = np.array([
-        [1, 0, x1],
-        [0, 1, y1],
-        [0, 0,  1],
+    A = np.array([
+        [1, 0, 0, x1],
+        [0, 1, 0, y1],
+        [0, 0, 1, z1],
+        [0, 0, 0,  1],
     ])
-    b = np.array([[x0], [y0], [1]])
-    x = np.linalg.solve(a, b)
+    b = np.array([[x0], [y0], [z0], [1]])
+    x = np.linalg.solve(A, b)
     print(x)
     return x
 
@@ -321,14 +364,14 @@ def solve_2d_translation_rotation(s0, s1, constraints):
         raise ValueError("Not enough constraints!")
             
     print(xs, ys)
-    a = np.array([
+    A = np.array([
         [1, 0, ys[0], -ys[1]],
         [0, 1, ys[1],  ys[0]],
         [1, 0, ys[2], -ys[3]],
         [0, 1, ys[3],  ys[2]],
     ])
     b = np.array([[xs[0]], [xs[1]], [xs[2]], [xs[3]]])
-    x = np.linalg.solve(a, b)
+    x = np.linalg.solve(A, b)
     print(x)
     return x
 
@@ -361,13 +404,24 @@ def solve_3d_translation(s0, s1, constraints):
         [0, 1, 0, y1],
         [0, 0, 1, z1],
     ])
-    b = np.array([[x0], [y0], [1]])
+    b = np.array([[x0], [y0], [z0]])
     x = np.linalg.solve(a, b)
     print(x)
     return x
     
 
-class SolutionTests(unittest.TestCase):
+class TestSolution(unittest.TestCase):
+    def test_build_distance_matrix(self):
+        d = build_distance_matrix(
+            np.array([
+                [0, 1],
+                [0, 1],
+                [0, 0],
+            ]))
+        print(d)
+        self.assertEqual(d.shape, (2, 2))
+        self.assertAlmostEqual(d[0][1], np.sqrt(2))
+        
     def test_2d_translation(self):
         # Check the case where we only have to correct a 2d translation.
         # Parse the reports.
@@ -385,28 +439,22 @@ class SolutionTests(unittest.TestCase):
         # Now we need to compute the transformation from each scanner other than
         # scanner 0 into 0's coordinate system.
         x = solve_2d_translation(scanners[0], scanners[1], constraints)
-        t_x, t_y, _ = x.flat
+        t_x, t_y, _, _ = x.flat
         print(t_x, t_y)
         self.assertEqual(t_x, 5)
         self.assertEqual(t_y, 2)
 
         # Check that the transform maps scanner one's beacons into the scanner
         # zero's coordinate space.
-        #
-        # TODO: get_beacon_array should return column vectors, ie:
-        #
-        #   --              --
-        #   |  x_0  x_1 ...  |
-        #   |  y_0  y_1 ...  |
-        #   --              --
-        s0 = scanners[0].get_beacon_array().T
-        s1 = scanners[1].get_beacon_array().T
+        s0 = scanners[0].get_beacon_array()
+        s1 = scanners[1].get_beacon_array()
         print(s0)
         print(s1)
         a = np.array([
-            [1, 0, t_x],
-            [0, 1, t_y],
-            [0, 0,   1],
+            [1, 0, 0, t_x],
+            [0, 1, 0, t_y],
+            [0, 0, 1, 0],
+            [0, 0, 0, 1],
         ])
         x = np.vstack((s1, np.ones(s1.shape[1])))
         print(a)
@@ -432,21 +480,26 @@ class SolutionTests(unittest.TestCase):
         x = solve_2d_translation_rotation(scanners[0], scanners[1], constraints)
         t_x, t_y, cos_theta, sin_theta = x.flat
         print(f"t_x = {t_x}, t_y = {t_y}, cos(theta) = {cos_theta}, sin(theta) = {sin_theta}")
+        # Note that with arccos(), we can't tell the difference between
+        # rotations which are multiples of π apart; for example, if cos(theta) =
+        # 0, then we could have a rotation of π/2, or a rotation of 3π/2. By
+        # convention, the arccos method in numpy always returns a value in [0,
+        # π]. Using the sign of sin(theta), we can determine if our angle is in
+        # the range [0, π] or [π, 2π].
         theta = np.arccos(cos_theta)
+        if sin_theta < 0:
+            theta += np.pi
         print(f"theta = {np.degrees(theta)}")
-        self.assertAlmostEqual(theta, np.pi / 2)
+        self.assertAlmostEqual(theta, 3 * np.pi / 2)
 
         # Check that the transform maps scanner one's beacons into the scanner
         # zero's coordinate space.
         #
-        # TODO: get_beacon_array should return column vectors, ie:
-        #
-        #   --              --
-        #   |  x_0  x_1 ...  |
-        #   |  y_0  y_1 ...  |
-        #   --              --
-        s0 = scanners[0].get_beacon_array().T
-        s1 = scanners[1].get_beacon_array().T
+        # NOTE: we're just dropping the z's here; it seemed easier than updating
+        # the 2d_rot method to handle passing through a dummy z coordinate (since
+        # doing that in the most obvious way results in a singular matrix).
+        s0 = scanners[0].get_beacon_array()
+        s1 = scanners[1].get_beacon_array()
         print(s0)
         print(s1)
         a = np.array([
@@ -454,9 +507,12 @@ class SolutionTests(unittest.TestCase):
             [np.sin(theta), np.cos(theta), t_y],
             [0, 0, 1],
         ])
-        x = np.vstack((s1, np.ones(s1.shape[1])))
+        x = np.vstack((s1[0:2], np.ones(s1.shape[1])))
         print(a)
         print(x)
+        # cos(theta)  -sin(theta)  t_x |   | x'
+        # sin(theta)  cos(theta)   t_y | * | y'
+        # 0           0            1   |   | 1
         b = a @ x
         print(b)
 
