@@ -2,6 +2,7 @@ import unittest
 
 from solution import Point, Bounds
 
+
 class BoundsTest(unittest.TestCase):
     def test_create(self):
         b = Bounds(-1, 1, 1, -1)
@@ -38,6 +39,7 @@ class BoundsTest(unittest.TestCase):
         self.assertEqual(b.right, 1)
         self.assertEqual(b.bottom, -1)
 
+        
 class PointTest(unittest.TestCase):
     def test_create(self):
         p = Point(0, 0)
@@ -62,6 +64,7 @@ class PointTest(unittest.TestCase):
         q = Point(1, 2)
         self.assertEqual(p - q, Point(2, 2))
 
+        
 class ScannerTest(unittest.TestCase):
     def test_create(self):
         s = Scanner(name="s0", position=Point(0, 0))
@@ -84,6 +87,20 @@ class ScannerTest(unittest.TestCase):
             ],
         )
         self.assertTrue(np.all(s.get_beacon_array() == np.array([[1, 1], [-1, -1]])))
+
+        
+class TestSolution(unittest.TestCase):
+    def test_build_distance_matrix(self):
+        d = build_distance_matrix(
+            np.array([
+                [0, 1],
+                [0, 1],
+                [0, 0],
+            ]))
+        print(d)
+        self.assertEqual(d.shape, (2, 2))
+        self.assertAlmostEqual(d[0][1], np.sqrt(2))
+
 
 if __name__ == "__main__":
     unittest.main()
