@@ -2,3 +2,9 @@
 \#*#
 __pycache__
 ._*
+
+# Puzzle inputs and output derived from them (AoC asks people not to publish inputs)
+input
+input*.txt
+*.log
+2019/day_03/wires.png
