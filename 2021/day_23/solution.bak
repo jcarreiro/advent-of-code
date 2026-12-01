@@ -1,0 +1,525 @@
+import argparse
+import collections
+import copy
+import heapq
+import itertools
+import logging
+import numpy as np
+import unittest
+
+from dataclasses import dataclass, field
+from enum import auto, Enum
+from typing import Optional
+
+@dataclass
+class Amphipod:
+    idx: list[int]
+    name: str
+
+    def get_type(self) -> str:
+        return self.name[:1]
+
+    def get_move_cost(self) -> int:
+        costs = {"A": 1, "B": 10, "C": 100, "D": 1000}
+        return costs[self.get_type()]
+
+    def get_target_room(self) -> int:
+        # These are the x coordinates of the correct room for each amphipod
+        # type, assuming the burrow layout is fixed.
+        rooms = {
+            "A": 3,
+            "B": 5,
+            "C": 7,
+            "D": 9,
+        }
+        return rooms[self.get_type()]
+
+    def is_in_correct_room(self) -> bool:
+        # XXX This assumes the burrow layout is fixed.
+        return self.idx[0] in [2, 3] and self.idx[1] == self.get_target_room()
+
+    def is_in_hallway(self) -> bool:
+        return self.idx[0] == 1
+
+# Finds all the amphipods in the burrow.
+#
+# burrow should be an ndarray.
+#
+# Returns a dictionary from amphipod names ('A0', 'A1', etc.) to Amphipods.
+def find_amphipods(burrow):
+    amphipods = {}
+    for idx, c in np.ndenumerate(burrow):
+        if c in "ABCD":
+            # The first amphipod we find for each type is called 'x0', and
+            # the second is 'x1'. We never expect more than two amphipods of
+            # each type.
+            name = c + "0"
+            if name in amphipods:
+                name = c + "1"
+
+            if name in amphipods:
+                raise ValueError(f"Found too many amphipods of type {c} in input!")
+
+            amphipods[name] = Amphipod(idx, name)
+            logging.debug(f"Found amphipod {name} at index {idx}.")
+    return amphipods
+
+def is_winning(amphipods):
+    for a in amphipods:
+        if a.is_in_correct_room():
+            # This amphipod is in the right room.
+            logging.info(f"Amphipod {a.name} is in the correct room!")
+        else:
+            logging.info(f"Amphipod {a.name} is not in the correct room!")
+            return False
+
+    # If we get here, all amphipods were in the correct rooms.
+    return True
+
+def check_bounds(idx, array):
+    if (idx[0] < 0 or idx[0] >= array.shape[0] or
+        idx[1] < 0 or idx[1] >= array.shape[1]):
+        raise ValueError(f"Index {idx} is not a valid index for array of shape {array.shape}!")
+
+# Finds the shortest path from start to end, using Djikstra's algorithm.
+#
+# Start should be a position of the form (y, x), and ends should be a list of
+# positions of the same form. Returns a list of paths, one for each of the
+# provided end spaces. If an end space can't be reached, an empty path will be
+# returned for it.
+def find_paths(start, ends, burrow):
+    # Check that the start and end(s) are actually in the array.
+    check_bounds(start, burrow)
+    for end in ends:
+        check_bounds(end, burrow)
+
+    logging.debug(f"Finding shortest path(s) from {start} to {ends}.")
+
+    # We're going to do with with pure numpy, for fun. We'll create an array
+    # with the distances, and mask it to indicate which nodes have already been
+    # visited. To find the neighbors for each node, we can check the original
+    # burrow array to see which adjacent spaces are empty, and use the mask to
+    # see which are unvisited (so we can update their distances; we could also
+    # do something a bit more fancy here, and just exclude impassable squares
+    # from the unvisited set in the first place).
+    #
+    # Note that, for the purposes of computing stuff like argmin(), masked
+    # arrays fill in the maximum permitted value for the dtype for any masked
+    # values. So we need to use a slightly smaller value as our "max distance"
+    # here.
+    MAX_DIST = 254
+    distances = np.ma.masked_array(
+        data=np.full_like(burrow, MAX_DIST, dtype=np.uint8),
+        mask=np.zeros_like(burrow, dtype=bool),
+    )
+    distances[start] = 0
+    while True:        
+        # We need an explicit check here to see if there any unvisited nodes
+        # left, since np.argmin() on a masked array that's completely masked
+        # will always return index 0 (see the note about fill values above).
+        if np.all(distances.mask):
+            logging.debug("All nodes are visited!")
+            break
+
+        # If all of the end spaces have been visited, then we're done.
+        if np.all(distances.mask[*list(zip(*ends))]):
+            logging.debug("All end spaces visited!")
+            break
+
+        # Get the unvisited node with the smallest distance from the start.
+        idx = np.unravel_index(np.argmin(distances), distances.shape)
+        logging.debug(f"Got idx={idx}, distance={distances[idx]}.")
+
+        # If the smallest distance is "infinity", then there is no path to the
+        # remaining end spaces.
+        if distances[idx] == MAX_DIST:
+            logging.debug("No path to remaining unvisited nodes!")
+            break
+
+        # Update the distance to each unvisited neighbor to be our new distance,
+        # or the current value, whichever is smaller.
+        DIRS = [(-1, 0), (0, -1), (1, 0), (0, 1)]
+        for d in DIRS:
+            nidx = (idx[0] + d[0], idx[1] + d[1])
+            logging.debug(f"nidx={nidx}")
+            # Make sure this is a valid index.
+            if (nidx[0] < 0 or nidx[0] >= burrow.shape[0] or
+                nidx[1] < 0 or nidx[1] >= burrow.shape[1]):
+                logging.debug(f"Skipped invalid index {nidx}.")
+                continue
+
+            # Have we already visited it?
+            if distances.mask[nidx]:
+                logging.debug(f"Skipped visited space {nidx}.")
+                continue
+
+            # Is this neighbor space passable?
+            if burrow[nidx] != '.':
+                logging.debug(f"Skipped impassable space {nidx} ({burrow[nidx]}).")
+                continue
+
+            # Update the cost for the space. Note that setting a value in a
+            # masked array unmasks it, but we should only ever be setting the
+            # cost for unvisited (unmasked) nodes, so that's fine.
+            c = distances[nidx]
+            d = distances[idx] + 1
+            distances[nidx] = min(c, d)
+            if c < d:
+                logging.debug(f"Not updating distnace to {nidx}, current distance ({c}) is shorter than new distance ({d}).")
+            else:
+                logging.debug(f"Updated distance to {nidx} from {c} to {d}!")
+
+        # Mark our current index as visited.
+        distances.mask[idx] = True
+
+    logging.debug(f"Got distance array:\n{distances}")
+    
+    # At this point, the distances array should have the costs to reach every
+    # space between start and end(s), which we can use to build the shortest
+    # paths.
+    paths = []
+    for end in ends:
+        logging.debug(f"Building shortest path to {end} from {start} using distance array.")
+
+        # If we never visited this end space, then there is no path to it.
+        if not distances.mask[end]:
+            logging.debug(f"No path was found to end space {end}!")
+            paths.append([])
+            continue
+        
+        path = [end]
+        idx = end
+        while idx != start:
+            logging.debug(f"Current index is {idx}.")
+    
+            # Follow the shortest path back towards the start.
+            nidx = None
+            cost = None
+            DIRS = [(-1, 0), (0, -1), (1, 0), (0, 1)]
+            for d in DIRS:
+                tmpidx = (idx[0] + d[0], idx[1] + d[1])
+                logging.debug(f"Checking cost for {tmpidx}.")
+    
+                # Make sure this is a valid index.
+                if (tmpidx[0] < 0 or tmpidx[0] >= burrow.shape[0] or
+                    tmpidx[1] < 0 or tmpidx[1] >= burrow.shape[1]):
+                    logging.debug(f"Skipped invalid index {tmpidx}.")
+                    continue
+    
+                # If this node is a shorter path than our current best next
+                # node, keep it for the next iteration. Note that we need to
+                # directly access the inner data array here so that we can read
+                # the masked values.
+                c = distances.data[tmpidx]
+                if cost is None or c < cost:
+                    logging.debug(f"Updated nidx to {tmpidx}, best cost is now {c}.")
+                    nidx = tmpidx
+                    cost = c
+    
+            # There must be a next node on the path at this point.
+            assert nidx is not None
+            path += [nidx]
+            idx = nidx
+        paths.append(list(reversed(path)))
+    logging.debug(f"Found paths: {paths}")
+    return paths
+
+class FindPathsTest(unittest.TestCase):
+    def test_simple(self):
+        paths = find_paths((0, 0), [(0, 1)], np.array([['.', '.']]))
+        self.assertEqual(paths, [[(0, 0), (0, 1)]])
+
+    def test_complex(self):
+        paths = find_paths(
+            (0, 0),
+            [(4, 4)],
+            np.array([
+                ['.', '.', '.', '.', '.'],
+                ['#', '#', '#', '#', '.'],
+                ['.', '.', '.', '.', '.'],
+                ['.', '#', '#', '#', '#'],
+                ['.', '.', '.', '.', '.'],
+            ]),
+        )
+        self.assertEqual(
+            paths,
+            [
+                [
+                    (0, 0),
+                    (0, 1),
+                    (0, 2),
+                    (0, 3),
+                    (0, 4),
+                    (1, 4),
+                    (2, 4),
+                    (2, 3),
+                    (2, 2),
+                    (2, 1),
+                    (2, 0),
+                    (3, 0),
+                    (4, 0),
+                    (4, 1),
+                    (4, 2),
+                    (4, 3),
+                    (4, 4),
+                ],
+            ],
+        )
+                         
+    def test_no_path(self):
+        paths = find_paths((0, 0), [(1, 1)], np.array([['.', '#'], ['#', '.']]))
+        self.assertEqual(paths, [[]])
+
+    def test_some_ends_spaces_unreachable(self):
+        # One end space is reachable, and one isn't.
+        paths = find_paths(
+            (0, 0),
+            [(4, 4), (2, 4)],
+            np.array([
+                ['.', '#', '.', '.', '.'],
+                ['.', '#', '.', '#', '#'],
+                ['.', '.', '.', '#', '.'],
+                ['.', '#', '.', '#', '#'],
+                ['.', '#', '.', '.', '.'],
+            ]),
+        )
+        self.assertEqual(
+            paths,
+            [
+                [
+                    (0, 0),
+                    (1, 0),
+                    (2, 0),
+                    (2, 1),
+                    (2, 2),
+                    (3, 2),
+                    (4, 2),
+                    (4, 3),
+                    (4, 4),
+                ],
+                [], # no path found
+            ],
+        )
+
+    def test_start_outside_bounds(self):
+        with self.assertRaises(ValueError):
+            find_paths((2, 2), [(1, 1)], np.array([['.', '.'], ['.', '.']]))
+
+    def test_end_outside_bounds(self):
+        with self.assertRaises(ValueError):
+            find_paths((0, 0), [(2, 2)], np.array([['.', '.'], ['.', '.']]))
+
+@dataclass(frozen=True, order=True)
+class State:
+    # The total cost of all the moves made so far.
+    total_cost: int
+
+    # The current state of each amphipod.
+    amphipods: list[Amphipod] = field(compare=False)
+
+    # The current state of the burrow.
+    burrow: np.array = field(compare=False)
+
+# Find all the paths from an Amphipod's current square to each square in ends,
+# and add a new state to the heap for each path found.
+def push_moves(amphipod, ends, initial_state, heap):
+    # Find all the paths to the target spaces.
+    start = amphipod.idx
+    logging.debug(f"Finding paths from {start} to {ends}.")
+    paths = find_paths(
+        start,
+        ends,
+        initial_state.burrow,
+    )
+
+    # For each path we found, create a new world state where the amphipod in our
+    # starting space followed that path to the corresponding target space.
+    for path in paths:
+        if path:
+            nidx = path[-1]
+            logging.debug(f"Pushing move to {nidx}.")
+            new_total_cost = initial_state.total_cost + amphipod.get_move_cost() * len(path)
+            new_amphipods = copy.deepcopy(initial_state.amphipods)
+            new_amphipods[amphipod.name].idx = nidx
+            new_burrow = np.copy(initial_state.burrow)
+            new_burrow[amphipod.idx] = '.'
+            new_burrow[nidx] = amphipod.get_type()
+            new_state = State(
+                new_total_cost,
+                new_amphipods,
+                new_burrow,
+            )
+            heapq.heappush(heap, new_state)
+            # print(f"Moving {amphipod.name} from {start} to {nidx}.")
+
+def hallway():
+    # Return the set of spaces that are in the hallway, as a list of (y, x)
+    # pairs. Note that amphipods are not allowed to stop on the space
+    # immediately outside a room, so we don't include those spaces in the
+    # result.
+    #
+    # XXX This assumes a fixed burrow layout.
+    return [
+        (1, 1),
+        (1, 2),
+        (1, 4),
+        (1, 6),
+        (1, 8),
+        (1, 10),
+        (1, 11),
+    ]
+
+def bfs():
+    step_count = 0
+    heap = [
+        State(
+            total_cost=0,
+            amphipods=copy.deepcopy(amphipods),
+            burrow=np.copy(burrow),
+        )
+    ]
+    while heap:
+        if step_count >= args.max_steps:
+            logging.info(f"Max step count {step_count} reached, exiting...")
+            break
+
+        s = heapq.heappop(heap)
+
+        # Print the current burrow state.
+        print(f"Step count: {step_count}")
+        for r in s.burrow:
+            print(''.join(r))
+        print()
+
+        step_count += 1
+        
+        # If this is a winning state, then we're done.
+        if all(a.is_in_correct_room() for n, a in s.amphipods.items()):
+            logging.info(f"Found winning state: {s}!")
+            break
+
+        for name, a in s.amphipods.items():
+            if a.is_in_correct_room():
+                # If this amphipod is already in the right room, we don't want
+                # to move it, unless it's blocking another amphipod that's in
+                # this room.
+                logging.debug(
+                    f"{a.name} is already in the correct room, checking to "
+                    "make sure it's not blocking another amphipod."
+                )
+
+                # XXX This assumes a fixed burrow layout.
+                if a.idx[0] == 2:
+                    logging.debug(f"Checking for another amphipod in space (3, {a.idx[1]}).")
+                    c = s.burrow[3, a.idx[1]]
+                    if c != "." and c != a.get_type():
+                        logging.info(f"{a.name} is blocking another amphipod of a different type, moving to hallway!")
+                        # Generate moves for this amphipod to the hallway.
+                        push_moves(a, hallway(), s, heap)
+            elif a.is_in_hallway():
+                # If this amphipod is in the hall, it can move into the correct
+                # room. Note that we only want to move it into the correct room
+                # if the room is empty, or if another amphipod of the same type
+                # is already there -- otherwise, we'll just block an amphipod
+                # that needs to move out of room later from doing so.
+                logging.info(f"{a.name} is in the hallway, moving to the correct room.")
+
+                # We only want to move to our room if it's empty, or if another
+                # amphipod of our type is already in the room.
+                #
+                # XXX This assumes a fixed burrow layout.
+                tx = a.get_target_room()
+                if s.burrow[2, tx] == '.':
+                    # The upper square in the room is empty; how about the lower?
+                    c = s.burrow[3, tx]
+                    if c == '.':
+                        # Both squares are empty, so try to move to the lower
+                        # square in the room.
+                        push_moves(a, [(3, tx)], s, heap)
+                    elif c == a.get_type():
+                        # If the lower square has an amphipod of our type, we
+                        # want to move to the upper square; otherwise, we don't
+                        # move.
+                        push_moves(a, [(2, tx)], s, heap)
+                    else:
+                        logging.info(f"{a.name} would block an amphipod by moving to its room; not moving.")
+            else:
+                # If this amphipod hasn't moved yet, it can move into the hall.
+                logging.info(f"{a.name} hasn't moved yet, moving them into the hallway.")
+
+                # Generate moves for this amphipod to the hallway.
+                push_moves(a, hallway(), s, heap)
+
+def dfs(amphipods, burrow):
+    # This is a DFS version of the solution. At each step, we move the amphipod
+    # with the lowest cost from the set of amphipods which can make a valid
+    # move, subject to the constraint that we don't move an amphipod in the
+    # hallway into its target room as long as an amphipod of a different type
+    # is in it.
+    #
+    # Find the amphipod with the lowest energy cost for which we can make a
+    # valid move.
+    for a in amphipods:
+        print(a)
+    
+                
+def main():
+    # In this problem, we are asked to organize a burrow of amphipods. The
+    # burrow consists of four rooms, connected by a single hallway, and the
+    # amphipods come in four types: A, B, C, and D. Moving an amphipod has an
+    # energy cost, which is different for each type: 1 energy per step for As,
+    # 10 for Bs, 100 for Cs, and 1000 for Ds. Given an initial arrangement of
+    # amphipods in the burrow, our goal is to find the sequence of moves with
+    # the lowest total cost which organizes the amphipods so that all of the As
+    # are in the left-most room, all of the B's are in the next room from the
+    # left, etc., as in the following digram:
+    #
+    #   #############
+    #   #...........#
+    #   ###A#B#C#D###
+    #     #A#B#C#D#
+    #     #########
+    #
+    # Amphipods can move up, left, down, or right into an unoccupied open space.
+    # There are a few additional movement rules for amphipods:
+    #
+    #   - Amiphods won't stop on the space immediately outside of any room (but
+    #     they can move into that space as long as they immediately continue
+    #     moving).
+    #
+    #   - Amphipods will never move from the hallway into a room unless the room
+    #     is the correct room for their type (but they can stay in an incorrect
+    #     room until they leave it for the first time).
+    #
+    #   - Once an amphipod stops moving in the hallway, it can't move again
+    #     until it can move into a room (as a corollary of the second rule,
+    #     above, this means once an amphipod stops moving in the hallway, it can
+    #     only move into the correct room for its type).
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--log-level", type=str, default='info')
+    parser.add_argument("--max-steps", type=int, default=int(1e6))
+    parser.add_argument("input_file", type=argparse.FileType())
+    args = parser.parse_args()
+
+    logging.basicConfig(level=getattr(logging, args.log_level.upper()))
+
+    # Read the burrow map from the input file.
+    lines = [l.rstrip() for l in args.input_file]
+    
+    # Pad short lines with spaces at the end to have the same length as the
+    # longest line.
+    max_len = max([len(l) for l in lines])
+    lines = [l + ' ' * (max_len - len(l)) for l in lines]
+
+    # Turn the burrow map into an ndarray.
+    burrow = np.array([[c for c in l] for l in lines])
+
+    # Find the initial location of each amphipod in the burrow.
+    amphipods = find_amphipods(burrow)
+
+    # Solve the problem.
+    dfs(amphipods, burrow)
+
+    
+if __name__ == "__main__":
+    main()
